@@ -1,0 +1,207 @@
+#!/bin/bash
+#
+# double-vpn: runs one VPN tunnel inside a Qubes OS VPN qube.
+#
+# setup.sh installs this file to /rw/config/double-vpn/. You normally don't
+# call it by hand; Qubes and systemd do:
+#
+#   double-vpn firewall   load kill switch + DNS rules (at boot, before networking)
+#   double-vpn boot       create and start the systemd service (from rc.local.d)
+#   double-vpn run        run the tunnel (from the systemd service)
+#   double-vpn stop       take the tunnel down (from the systemd service)
+#   double-vpn dns-up     called by OpenVPN once the server has pushed its DNS
+
+set -uo pipefail
+
+CONF_DIR=/rw/config/double-vpn
+RUN_DIR=/run/double-vpn
+RESOLV_CONF=/etc/resolv.conf
+UPLINK=eth0
+TABLE=double_vpn
+SELF=$CONF_DIR/double-vpn
+
+log() { echo "double-vpn: $*" >&2; }
+die() { log "ERROR: $*"; exit 1; }
+
+load_settings() {
+    # Written by setup.sh: ROLE, TUN, MTU, STATIC_DNS
+    # shellcheck source=/dev/null
+    . "$CONF_DIR/settings" || die "cannot read $CONF_DIR/settings, run setup.sh again"
+    : "${ROLE:?}" "${TUN:?}" "${MTU:?}"
+}
+
+# DNS server to use inside the tunnel. WireGuard has it in the config file,
+# OpenVPN learns it from the server on every connect.
+current_dns() {
+    if [ -n "${STATIC_DNS:-}" ]; then
+        echo "$STATIC_DNS"
+    elif [ -r "$RUN_DIR/dns" ]; then
+        cat "$RUN_DIR/dns"
+    fi
+}
+
+# Everything lives in our own nftables tables, which are replaced atomically.
+# Running this again is therefore always safe, and Qubes never touches them.
+cmd_firewall() {
+    local dns dns_in='' dns_out='' endpoints='' proto addr port
+    dns=$(current_dns)
+
+    if [ -n "$dns" ]; then
+        # Qubes rebuilds its own "dnat-dns" chain (priority dstnat = -100) when
+        # the network changes. For chains with equal priority the one added last
+        # wins, so we use -110 to always be first.
+        dns_in="iifname \"vif*\" meta l4proto { tcp, udp } th dport 53 dnat to $dns"
+        dns_out="oifname != \"lo\" meta l4proto { tcp, udp } th dport 53 dnat to $dns"
+    fi
+
+    while read -r proto addr port; do
+        [ -n "$port" ] || continue
+        endpoints+="ip daddr $addr $proto dport $port accept"$'\n        '
+    done < "$CONF_DIR/endpoints"
+
+    nft -f - <<EOF || die "could not load the firewall rules"
+table ip $TABLE
+delete table ip $TABLE
+table ip $TABLE {
+    chain dns_forwarded {
+        type nat hook prerouting priority -110; policy accept;
+        $dns_in
+    }
+    chain dns_local {
+        type nat hook output priority -110; policy accept;
+        $dns_out
+    }
+    chain forward {
+        type filter hook forward priority -10; policy accept;
+        # Kill switch: qubes behind this one can only use the tunnel.
+        iifname "$UPLINK" counter drop
+        oifname "$UPLINK" counter drop
+        iifname "vif*" oifname != "$TUN" counter drop
+        # Make TCP connections fit in the tunnel, in both directions.
+        oifname "$TUN" tcp flags syn / syn,rst tcp option maxseg size set $((MTU - 40))
+        iifname "$TUN" tcp flags syn / syn,rst tcp option maxseg size set $((MTU - 40))
+    }
+    chain output {
+        type filter hook output priority 0; policy accept;
+        # This qube itself may only talk to the VPN server outside the tunnel.
+        oifname != "$UPLINK" accept
+        $endpoints
+        counter drop
+    }
+}
+table ip6 $TABLE
+delete table ip6 $TABLE
+table ip6 $TABLE {
+    # The tunnels are IPv4 only, so IPv6 must not get out at all.
+    chain forward {
+        type filter hook forward priority -10; policy drop;
+    }
+    chain output {
+        type filter hook output priority 0; policy accept;
+        oifname "$UPLINK" counter drop
+    }
+}
+EOF
+}
+
+# Point everything at the VPN's DNS server: the qubes behind us (nftables),
+# this qube (resolv.conf / systemd-resolved), and the Qubes firewall, which
+# reads resolv.conf to know which DNS server restricted qubes may reach.
+apply_dns() {
+    local dns=$1
+    mkdir -p "$RUN_DIR"
+    echo "$dns" > "$RUN_DIR/dns"
+    cmd_firewall
+
+    if command -v resolvectl >/dev/null && systemctl is-active -q systemd-resolved 2>/dev/null; then
+        resolvectl dns "$TUN" "$dns" || log "resolvectl dns failed"
+        resolvectl domain "$TUN" '~.' || log "resolvectl domain failed"
+    fi
+
+    if [ "$(cat "$RESOLV_CONF" 2>/dev/null)" != "nameserver $dns" ]; then
+        rm -f "$RESOLV_CONF"    # may be a symlink into /run
+        echo "nameserver $dns" > "$RESOLV_CONF"
+        if command -v restorecon >/dev/null; then restorecon "$RESOLV_CONF" || :; fi
+        systemctl --no-block try-reload-or-restart qubes-firewall.service 2>/dev/null || :
+    fi
+    log "DNS goes to $dns through $TUN"
+}
+
+# OpenVPN hands over pushed options as foreign_option_1="dhcp-option DNS 10.x.x.x"
+cmd_dns_up() {
+    local i=1 var kind name value
+    while var=foreign_option_$i; [ -n "${!var:-}" ]; do
+        read -r kind name value _ <<< "${!var}"
+        if [ "$kind $name" = "dhcp-option DNS" ] && [[ $value =~ ^[0-9]+(\.[0-9]+){3}$ ]]; then
+            apply_dns "$value"
+            return 0
+        fi
+        i=$((i + 1))
+    done
+    # Returning an error here would make OpenVPN give up on a working tunnel.
+    log "WARNING: the server pushed no IPv4 DNS server, names will not resolve." \
+        "Add 'dhcp-option DNS <ip>' to proton.ovpn and run setup.sh again."
+    return 0
+}
+
+cmd_run() {
+    # Never start a tunnel without a working kill switch.
+    cmd_firewall
+    case $ROLE in
+        openvpn)
+            exec openvpn --cd "$CONF_DIR" --config client.ovpn
+            ;;
+        wireguard)
+            # Clean up after a crash or an interrupted start.
+            if ip link show dev "$TUN" >/dev/null 2>&1; then
+                wg-quick down "$CONF_DIR/$TUN.conf" || ip link delete dev "$TUN"
+            fi
+            wg-quick up "$CONF_DIR/$TUN.conf" || die "wg-quick failed"
+            apply_dns "$STATIC_DNS"
+            ;;
+    esac
+}
+
+cmd_stop() {
+    if [ "$ROLE" = wireguard ] && ip link show dev "$TUN" >/dev/null 2>&1; then
+        wg-quick down "$CONF_DIR/$TUN.conf"
+    fi
+}
+
+# /etc is reset on every boot in an AppVM, so the unit is generated each time.
+cmd_boot() {
+    local type
+    if [ "$ROLE" = openvpn ]; then
+        # OpenVPN exits when the connection is lost (see setup.sh). systemd then
+        # starts it from scratch, which also repairs the routes.
+        type=$'Type=simple\nRestart=always'
+    else
+        type=$'Type=oneshot\nRemainAfterExit=yes\nRestart=on-failure'
+    fi
+    # "env" is there for Fedora's SELinux policy: started this way the script
+    # and the VPN run unconfined, instead of in domains that may not run nft.
+    cat > /run/systemd/system/double-vpn.service <<EOF
+[Unit]
+Description=Double VPN tunnel ($ROLE)
+After=network.target qubes-network-uplink@$UPLINK.service
+StartLimitIntervalSec=0
+
+[Service]
+$type
+RestartSec=5
+ExecStart=/usr/bin/env bash $SELF run
+ExecStop=/usr/bin/env bash $SELF stop
+EOF
+    systemctl daemon-reload
+    systemctl restart --no-block double-vpn.service
+}
+
+load_settings
+case ${1:-} in
+    firewall) cmd_firewall ;;
+    boot)     cmd_boot ;;
+    run)      cmd_run ;;
+    stop)     cmd_stop ;;
+    dns-up)   cmd_dns_up ;;
+    *)        die "usage: double-vpn firewall|boot|run|stop|dns-up" ;;
+esac

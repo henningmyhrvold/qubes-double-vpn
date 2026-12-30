@@ -1,0 +1,4 @@
+# VPN configs and credentials must never be committed
+*.ovpn
+*.conf
+userpass*

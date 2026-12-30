@@ -1,0 +1,2 @@
+FROM docker.io/library/debian:13
+RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends openvpn wireguard-tools nftables iproute2 iputils-ping curl python3 openssl procps tcpdump shellcheck dnsutils iptables ca-certificates >/dev/null
